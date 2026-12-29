@@ -399,6 +399,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
   const scheduledFinalizes = yield* Queue.unbounded<Duration.Input>();
   const promptSettledWithBackgroundWork = yield* Queue.unbounded<void>();
   const promptCallbacks = yield* Queue.unbounded<void>();
+  const promptBlockingWaits = yield* Queue.unbounded<void>();
   const inactivityChecks = yield* Queue.unbounded<"done" | "rearm" | "retired">();
   const parkedPollerAsleep = yield* Latch.make(false);
   const controllers: Array<FakeAcpRuntimeController> = [];
@@ -486,6 +487,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
           : {}),
         testHooks: {
           afterPromptCallback: () => Queue.offer(promptCallbacks, undefined),
+          onPromptBlockingWait: () => Queue.offer(promptBlockingWaits, undefined),
           onDeferredFinalizeScheduled: (debounce) => Queue.offer(scheduledFinalizes, debounce),
           afterPromptSettledWithBackgroundWork: () =>
             Queue.offer(promptSettledWithBackgroundWork, undefined),
@@ -533,6 +535,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     scheduledFinalizes,
     promptSettledWithBackgroundWork,
     promptCallbacks,
+    promptBlockingWaits,
     inactivityChecks,
     /** Runs the parked-subagent poller's next read; advancing during a real file read would skip it. */
     pollParkedSubagents: Effect.andThen(parkedPollerAsleep.await, TestClock.adjust("3 seconds")),
@@ -2670,6 +2673,493 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           [steerId, "completed", false],
         ]);
       }).pipe(Effect.provide(layerSession)),
+    );
+  });
+
+  describe("prompt-blocking steer races and refused steers", () => {
+    const waitingForRequestError = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      method: "session/prompt",
+      errorMessage:
+        "Can't add this prompt to session: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+    });
+
+    it.effect(
+      "declines a steer while an incoming elicitation arrived on the transport before admission",
+      () =>
+        Effect.gen(function* () {
+          const agy = yield* openRunningCommand(
+            {},
+            { agentVersion: "1.5.11", holdsFirstPrompt: true },
+          );
+          const turn = yield* agy.thread.startTurn("chart");
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId,
+          );
+          const attached = agy.controller().attachedInput();
+          yield* attached.onIncomingRequest!("req-elic-pre-admit", "elicitation/create", {});
+
+          const declined = yield* Effect.flip(turn.steer("Steer during incoming elicitation"));
+          assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+          assert.lengthOf(agy.prompts, 1);
+
+          yield* attached.onOutgoingResponse!("req-elic-pre-admit");
+          yield* turn.steer("Steer after elicitation response flushes");
+          assert.lengthOf(agy.prompts, 2);
+
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* agy.send(u.msg("Done."));
+          yield* agy.send(AGY_USAGE);
+          yield* agy.releaseSteer;
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "holds a steer until an auto-approved permission response flushes on the transport",
+      () =>
+        Effect.gen(function* () {
+          const allowFlush = yield* Deferred.make<void>();
+          const flushReached = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const releaseSteer = yield* Deferred.make<void>();
+          const steerPromptStarted = yield* Deferred.make<void>();
+          let flushedBeforeSteer = false;
+          let flushed = false;
+          const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+          const agy = yield* openAgyHarness({
+            agentVersion: "1.5.11",
+            runtime: {
+              onPrompt: Effect.fn("autoPermFlush.onPrompt")(function* (payload, _o, ctrl) {
+                prompts.push(payload.prompt);
+                if (prompts.length === 1) {
+                  yield* ctrl.emitSessionUpdate(
+                    normalizeAntigravitySessionUpdate({
+                      sessionId: SESSION_ID,
+                      update: u.msg("Working."),
+                    }).update,
+                  );
+                  yield* Deferred.await(releaseFirst);
+                  return END_TURN;
+                }
+                flushedBeforeSteer = flushed;
+                yield* Deferred.succeed(steerPromptStarted, undefined);
+                yield* Deferred.await(releaseSteer);
+                return END_TURN;
+              }),
+            },
+          });
+          const turn = yield* agy.thread.startTurn("initial");
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.type === "assistant_message",
+          );
+          const attached = agy.controller().attachedInput();
+          const origOutgoing = attached.onOutgoingResponse;
+          (attached as { onOutgoingResponse?: typeof origOutgoing }).onOutgoingResponse = (id) =>
+            Deferred.succeed(flushReached, undefined).pipe(
+              Effect.andThen(Deferred.await(allowFlush)),
+              Effect.andThen(
+                Effect.sync(() => {
+                  flushed = true;
+                }),
+              ),
+              Effect.andThen(origOutgoing?.(id) ?? Effect.void),
+            );
+
+          const permFiber = yield* agy
+            .controller()
+            .requestPermission({
+              sessionId: SESSION_ID,
+              toolCall: {
+                toolCallId: "call_auto_read",
+                kind: "read",
+                title: "Read foo.ts",
+                status: "pending",
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* Deferred.await(flushReached);
+
+          const steerFiber = yield* turn
+            .steer("Steer after auto-approved permission")
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* Queue.take(agy.promptBlockingWaits);
+          assert.isFalse(yield* Deferred.isDone(steerPromptStarted));
+          assert.lengthOf(prompts, 1);
+
+          yield* Deferred.succeed(allowFlush, undefined);
+          yield* Fiber.join(permFiber);
+          yield* Fiber.join(steerFiber);
+          yield* Deferred.await(steerPromptStarted);
+          assert.isTrue(flushedBeforeSteer);
+          assert.lengthOf(prompts, 2);
+
+          yield* Deferred.succeed(releaseFirst, undefined);
+          yield* Deferred.succeed(releaseSteer, undefined);
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "preserves the running turn and subagents when the agent refuses a steer with -32603",
+      () =>
+        Effect.gen(function* () {
+          const releaseFirst = yield* Deferred.make<void>();
+          const agy = yield* openRunningCommand(
+            {},
+            {
+              agentVersion: "1.5.11",
+              holdsFirstPrompt: true,
+              beforeFirstPromptEnds: Deferred.await(releaseFirst),
+              onFollowUpPrompt: () => Effect.fail(waitingForRequestError),
+            },
+          );
+          const turn = yield* agy.thread.startTurn("chart");
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId,
+          );
+          yield* agy.send(
+            u.tc("call_worker", "Run invoke_subagent", "other", "completed", {
+              Role: "Worker",
+              Prompt: "Analyze logs",
+            }),
+          );
+          yield* agy.harness.awaitEventOf(
+            "subagent.updated",
+            (e) => e.subagent.nativeTaskRef?.nativeId === "call_worker",
+          );
+          const steerId = MessageId.make("message-refused-steer-32603");
+          yield* turn.steer("Check something else too", { messageId: steerId });
+
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerId && e.status === "pending",
+          );
+          assert.isEmpty(agy.harness.eventsOf("turn.terminal"));
+
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* agy.send(u.msg("Original work finished."));
+          yield* agy.send(AGY_USAGE);
+          yield* Deferred.succeed(releaseFirst, undefined);
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+
+          const workerStatuses = agy.harness
+            .eventsOf("subagent.updated")
+            .filter((e) => e.subagent.nativeTaskRef?.nativeId === "call_worker")
+            .map((e) => e.subagent.status);
+          assert.isNotEmpty(workerStatuses);
+          assert.notInclude(workerStatuses, "failed");
+          assert.equal(workerStatuses.at(-1), "idle");
+          assert.notInclude(
+            agy.harness
+              .eventsOf("steer.updated")
+              .filter((e) => e.messageId === steerId)
+              .map((e) => e.status),
+            "completed",
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect("preserves a continuation turn when its first steer is refused with -32603", () =>
+      Effect.gen(function* () {
+        const agy = yield* openRunningCommand(
+          { IsDaemon: true, WaitMsBeforeAsync: 500 },
+          {
+            agentVersion: "1.5.11",
+            onFollowUpPrompt: () => Effect.fail(waitingForRequestError),
+          },
+        );
+        assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+        yield* agy.send(u.cmdDone(agy.command));
+        assert.lengthOf(agy.offers, 1);
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+        const followUp = {
+          toolCallId: "call_cont_build",
+          kind: "execute",
+          title: "vp run build",
+        } as const;
+        yield* agy.send({ sessionUpdate: "tool_call", ...followUp, status: "in_progress" });
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.nativeItemRef?.nativeId === followUp.toolCallId,
+        );
+
+        const steerId = MessageId.make("message-cont-refused-steer");
+        yield* cont.steer("Skip build", { messageId: steerId });
+        yield* agy.harness.awaitEventOf(
+          "steer.updated",
+          (e) => e.messageId === steerId && e.status === "pending",
+        );
+        const contTurnId = (yield* cont.awaitStarted()).id;
+        assert.isEmpty(
+          agy.harness.eventsOf("turn.terminal").filter((e) => e.providerTurnId === contTurnId),
+        );
+
+        yield* agy.send({ sessionUpdate: "tool_call_update", ...followUp, status: "completed" });
+        yield* agy.send(u.msg("Continuation finished."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* cont.awaitTerminal()).status, "completed");
+        assert.notInclude(
+          agy.harness
+            .eventsOf("steer.updated")
+            .filter((e) => e.messageId === steerId)
+            .map((e) => e.status),
+          "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "does not settle a continuation turn when a superseded steer is refused while a newer steer runs",
+      () =>
+        Effect.gen(function* () {
+          const rejectA = yield* Deferred.make<void>();
+          const releaseB = yield* Deferred.make<void>();
+          const startedA = yield* Deferred.make<void>();
+          const startedB = yield* Deferred.make<void>();
+          let followUps = 0;
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              agentVersion: "1.5.11",
+              onFollowUpPrompt: ({ send }) => {
+                followUps += 1;
+                if (followUps === 1) {
+                  return Deferred.succeed(startedA, undefined).pipe(
+                    Effect.andThen(Deferred.await(rejectA)),
+                    Effect.andThen(Effect.fail(waitingForRequestError)),
+                  );
+                }
+                return Deferred.succeed(startedB, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseB)),
+                  Effect.andThen(send(u.msg("Steer B completed."))),
+                  Effect.andThen(send(AGY_USAGE)),
+                  Effect.as(END_TURN),
+                );
+              },
+            },
+          );
+          assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+          const contTurnId = (yield* cont.awaitStarted()).id;
+
+          const steerAId = MessageId.make("message-cont-steer-a");
+          const steerBId = MessageId.make("message-cont-steer-b");
+          yield* cont.steer("First steer", { messageId: steerAId });
+          yield* Deferred.await(startedA);
+
+          yield* cont.steer("Second steer", { messageId: steerBId });
+          yield* Deferred.await(startedB);
+
+          yield* Deferred.succeed(rejectA, undefined);
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerAId && e.status === "pending",
+          );
+          yield* TestClock.adjust("5 seconds");
+          assert.isEmpty(
+            agy.harness.eventsOf("turn.terminal").filter((e) => e.providerTurnId === contTurnId),
+          );
+
+          yield* Deferred.succeed(releaseB, undefined);
+          assert.equal((yield* cont.awaitTerminal()).status, "completed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "preserves a continuation turn when overlapping steers are both refused with -32603",
+      () =>
+        Effect.gen(function* () {
+          const rejectA = yield* Deferred.make<void>();
+          const rejectB = yield* Deferred.make<void>();
+          const startedA = yield* Deferred.make<void>();
+          const startedB = yield* Deferred.make<void>();
+          let followUps = 0;
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              agentVersion: "1.5.11",
+              onFollowUpPrompt: () => {
+                followUps += 1;
+                const started = followUps === 1 ? startedA : startedB;
+                const reject = followUps === 1 ? rejectA : rejectB;
+                return Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(reject)),
+                  Effect.andThen(Effect.fail(waitingForRequestError)),
+                );
+              },
+            },
+          );
+          assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+          const contTurnId = (yield* cont.awaitStarted()).id;
+          const followUp = {
+            toolCallId: "call_cont_double_refused",
+            kind: "execute",
+            title: "vp run test",
+          } as const;
+          yield* agy.send({ sessionUpdate: "tool_call", ...followUp, status: "in_progress" });
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.nativeItemRef?.nativeId === followUp.toolCallId,
+          );
+
+          const steerAId = MessageId.make("message-cont-double-steer-a");
+          const steerBId = MessageId.make("message-cont-double-steer-b");
+          yield* cont.steer("First steer", { messageId: steerAId });
+          yield* Deferred.await(startedA);
+          yield* cont.steer("Second steer", { messageId: steerBId });
+          yield* Deferred.await(startedB);
+
+          yield* Deferred.succeed(rejectB, undefined);
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerBId && e.status === "pending",
+          );
+          yield* Deferred.succeed(rejectA, undefined);
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerAId && e.status === "pending",
+          );
+
+          assert.isEmpty(
+            agy.harness.eventsOf("turn.terminal").filter((e) => e.providerTurnId === contTurnId),
+          );
+
+          yield* agy.send({ sessionUpdate: "tool_call_update", ...followUp, status: "completed" });
+          yield* agy.send(u.msg("Continuation finished after double refusal."));
+          yield* agy.send(AGY_USAGE);
+          yield* TestClock.adjust("3 seconds");
+          assert.equal((yield* cont.awaitTerminal()).status, "completed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "preserves the original prompt's outcome baseline across chained refused steers",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-ag-chained-refused-steers-");
+          const releaseFirst = yield* Deferred.make<void>();
+          const rejectA = yield* Deferred.make<void>();
+          const rejectB = yield* Deferred.make<void>();
+          const startedA = yield* Deferred.make<void>();
+          const startedB = yield* Deferred.make<void>();
+          let followUps = 0;
+          const agy = yield* openRunningCommand(
+            {},
+            {
+              profileDirectory: profile.dir,
+              agentVersion: "1.6.1",
+              holdsFirstPrompt: true,
+              initialToolCalls: [u.thought("Working on prompt 1.")],
+              skipInitialReply: true,
+              skipInitialUsage: true,
+              beforeFirstPromptEnds: Deferred.await(releaseFirst),
+              onFollowUpPrompt: () => {
+                followUps += 1;
+                const started = followUps === 1 ? startedA : startedB;
+                const reject = followUps === 1 ? rejectA : rejectB;
+                return Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(reject)),
+                  Effect.andThen(Effect.fail(waitingForRequestError)),
+                );
+              },
+            },
+          );
+          const turn = yield* agy.thread.startTurn("prompt 1");
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.type === "reasoning",
+          );
+          // Record an upstream error on the original prompt before either steer snapshots its baseline.
+          yield* profile.appendStep(
+            17,
+            3,
+            "Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+          );
+
+          const steerAId = MessageId.make("message-chained-refused-a");
+          const steerBId = MessageId.make("message-chained-refused-b");
+          yield* turn.steer("Steer A", { messageId: steerAId });
+          yield* Deferred.await(startedA);
+          yield* turn.steer("Steer B", { messageId: steerBId });
+          yield* Deferred.await(startedB);
+
+          yield* Deferred.succeed(rejectA, undefined);
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerAId && e.status === "pending",
+          );
+          yield* Deferred.succeed(rejectB, undefined);
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerBId && e.status === "pending",
+          );
+
+          yield* Deferred.succeed(releaseFirst, undefined);
+          assert.equal((yield* turn.awaitTerminal()).status, "failed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "clears a rejected deferred steer from pendingPromptSteers so silent reply verification still runs",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-ag-refused-deferred-steer-");
+          const neverSettleFirst = yield* Deferred.make<void>();
+          const agy = yield* openRunningCommand(
+            {},
+            {
+              profileDirectory: profile.dir,
+              agentVersion: "1.5.11",
+              holdsFirstPrompt: true,
+              initialToolCalls: [u.thought("Thinking on prompt 1.")],
+              skipInitialReply: true,
+              skipInitialUsage: true,
+              hasPendingReply: () => Effect.succeed(false),
+              beforeFirstPromptEnds: Deferred.await(neverSettleFirst),
+              onFollowUpPrompt: () => Effect.fail(waitingForRequestError),
+            },
+          );
+          const turn = yield* agy.thread.startTurn("prompt 1");
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.type === "reasoning",
+          );
+          yield* profile.appendStep(14, 3, "prompt 1");
+          const steerId = MessageId.make("message-refused-deferred-steer");
+          yield* turn.steer("Deferred steer that agy rejects", { messageId: steerId });
+
+          yield* agy.harness.awaitEventOf(
+            "steer.updated",
+            (e) => e.messageId === steerId && e.status === "pending",
+          );
+          yield* profile.appendStep(15, 3, "Final answer for prompt 1.");
+          yield* agy.send(u.msg("Final answer for prompt 1."));
+          yield* agy.send(AGY_USAGE);
+
+          const terminal = yield* turn.awaitTerminal().pipe(Effect.forkScoped);
+          yield* TestClock.adjust("10 seconds");
+          assert.equal((yield* Fiber.join(terminal)).status, "completed");
+        }).pipe(Effect.provide(layerSession)),
     );
   });
 
